@@ -11,6 +11,12 @@ import java.util.Map;
 public class AssignmentStatsDTO {
 
     private int    currentSeason;
+    /** "STANDARD" o "TIER". */
+    private String mode;
+    /** Solo TIER: "PREVIOUS" o "CURRENT". */
+    private String rankingReference;
+    /** Solo TIER: numero della season la cui classifica ha determinato i gruppi. */
+    private Integer rankingSeason;
     private List<ConfiguredBossDTO> bosses;
     /** Initial assignments computed by the algorithm. */
     private List<PlayerAssignmentDTO> playerAssignments;
@@ -27,8 +33,10 @@ public class AssignmentStatsDTO {
         private double guildAverage;
         private List<PlayerStatDTO> playerStats;
         private List<MiniDTO>       minis;
-        /** True when no API battle data exists yet; all assignments are forced to sconsigliato. */
+        /** True when no API battle data exists yet; in STANDARD mode all assignments are forced to sconsigliato. */
         private boolean noStats;
+        /** Solo TIER: true se il boss è top tier (mai fuori dagli ultimi 5 livelli). */
+        private boolean topTier;
     }
 
     @Data
@@ -57,6 +65,8 @@ public class AssignmentStatsDTO {
     public static class PlayerAssignmentDTO {
         private String userId;
         private String playerName;
+        /** Solo TIER: "TOP" o "MID". */
+        private String tier;
         /** Key = "bossApiType" or "bossApiType__miniUnitId", value = "consigliato"|"affrontabile"|"sconsigliato". */
         private Map<String, String> assignments;
     }

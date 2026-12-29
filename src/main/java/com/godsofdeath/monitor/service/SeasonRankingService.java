@@ -47,7 +47,22 @@ public class SeasonRankingService {
                 .stream()
                 .collect(Collectors.toMap(PlayerDocument::getUserId, p -> p));
 
-        List<Map<String, Object>> entries = getEntries(seasonData);
+        List<PlayerRankDTO> ranking = computeRanking(getEntries(seasonData), enabledPlayers);
+
+        return GenericResponseDTO.ok("Classifica recuperata", SeasonRankingDTO.builder()
+                .season(selectedSeason)
+                .availableSeasons(availableSeasons)
+                .ranking(ranking)
+                .build());
+    }
+
+    /**
+     * Classifica complessiva (boss + side) calcolata su entry già scaricate, senza I/O.
+     * Condivisa tra Season Table e modalità Tier delle assegnazioni. Include tutti i giocatori
+     * abilitati: chi non ha attacchi validi compare con pciPercent 0 e validAttackCount 0.
+     */
+    List<PlayerRankDTO> computeRanking(List<Map<String, Object>> entries,
+                                       Map<String, PlayerDocument> enabledPlayers) {
         Set<String> lastLegendary = lastLegendaryGroups(entries);
 
         // Pass 1: guild average per target key (unitId|rarity), excluding killing blows
@@ -127,7 +142,7 @@ public class SeasonRankingService {
             totalValid.merge(userId, validCount, Integer::sum);
         }
 
-        List<PlayerRankDTO> ranking = enabledPlayers.values().stream()
+        return enabledPlayers.values().stream()
                 .map(p -> {
                     String uid        = p.getUserId();
                     int    tv         = totalValid.getOrDefault(uid, 0);
@@ -141,12 +156,6 @@ public class SeasonRankingService {
                 })
                 .sorted(Comparator.comparingDouble(PlayerRankDTO::getPciPercent).reversed())
                 .collect(Collectors.toList());
-
-        return GenericResponseDTO.ok("Classifica recuperata", SeasonRankingDTO.builder()
-                .season(selectedSeason)
-                .availableSeasons(availableSeasons)
-                .ranking(ranking)
-                .build());
     }
 
     /**

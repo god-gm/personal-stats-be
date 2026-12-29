@@ -28,9 +28,22 @@ public class AssignmentService {
     private final SysConfigRepository   sysConfigRepository;
     private final AssignmentRepository  assignmentRepository;
     private final HiddenSideRepository  hiddenSideRepository;
+    private final SeasonRankingService  seasonRankingService;
 
     @Value("${tacticus.api.base-url}")
     private String tacticusBaseUrl;
+
+    // ── Modalità di calcolo ────────────────────────────────────────────────
+    private static final String MODE_STANDARD = "STANDARD";
+    private static final String MODE_TIER     = "TIER";
+    private static final String REF_PREVIOUS  = "PREVIOUS";
+    private static final String REF_CURRENT   = "CURRENT";
+    private static final String TIER_TOP      = "TOP";
+    private static final String TIER_MID      = "MID";
+    /** Modalità TIER: numero massimo di top player. */
+    private static final int TOP_PLAYERS_COUNT = 15;
+    /** Modalità TIER: i tier valgono solo per gli ultimi N livelli configurati (stesso valore nel FE). */
+    private static final int TIER_LEVELS_COUNT = 5;
 
     // ── Rarity ordering (higher = better) ──────────────────────────────────
     private static final Map<String, Integer> RARITY_ORDER;
@@ -49,6 +62,16 @@ public class AssignmentService {
     // ────────────────────────────────────────────────────────────────────────
 
     public GenericResponseDTO<AssignmentStatsDTO> computeStats(AssignmentConfigInputDTO input) {
+        String mode = input.getMode() != null ? input.getMode() : MODE_STANDARD;
+        if (!MODE_STANDARD.equals(mode) && !MODE_TIER.equals(mode)) {
+            return GenericResponseDTO.ko("Modalità non valida (atteso STANDARD o TIER)");
+        }
+        boolean tierMode = MODE_TIER.equals(mode);
+        String rankingReference = input.getRankingReference() != null ? input.getRankingReference() : REF_PREVIOUS;
+        if (tierMode && !REF_PREVIOUS.equals(rankingReference) && !REF_CURRENT.equals(rankingReference)) {
+            return GenericResponseDTO.ko("Classifica di riferimento non valida (atteso PREVIOUS o CURRENT)");
+        }
+
         String guildApiKey = sysConfigRepository.getValue("API-KEY")
                 .orElseThrow(() -> new IllegalStateException("API-KEY non configurata"));
 
@@ -73,6 +96,27 @@ public class AssignmentService {
         Map<String, PlayerDocument> enabledPlayers = playerRepository.findAllEnabled()
                 .stream()
                 .collect(Collectors.toMap(PlayerDocument::getUserId, p -> p));
+
+        // --- 3b. Tier mode: top players from the reference season ranking ---
+        // Unlike the stats aggregation, a missing season is an error here: no silent fallback.
+        int rankingSeason = REF_CURRENT.equals(rankingReference) ? currentSeason : currentSeason - 1;
+        Set<String> topPlayerIds = Set.of();
+        if (tierMode) {
+            Optional<SeasonData> reference = allSeasons.stream()
+                    .filter(sd -> sd.seasonId == rankingSeason)
+                    .findFirst();
+            if (reference.isEmpty()) {
+                return GenericResponseDTO.ko("Classifica della season " + rankingSeason
+                        + " non disponibile: dati non recuperabili");
+            }
+            topPlayerIds = selectTopPlayers(
+                    seasonRankingService.computeRanking(getEntries(reference.get().data), enabledPlayers));
+            if (topPlayerIds.isEmpty()) {
+                return GenericResponseDTO.ko("La classifica della season " + rankingSeason
+                        + " è vuota: nessun attacco valido");
+            }
+        }
+        Set<Integer> tierLevelIds = tierMode ? lastTierLevelIds(input.getLevels()) : Set.of();
 
         // --- 4. Anag levels ordered ---
         List<com.godsofdeath.monitor.document.AnagLevelDocument> levels =
@@ -156,15 +200,20 @@ public class AssignmentService {
                     .playerStats(playerStatList)
                     .minis(minis)
                     .noStats(noStats)
+                    .topTier(entry.isTopTier() && tierLevelIds.contains(entry.getLevelId()))
                     .build());
         }
 
         // --- 7. Compute initial assignments ---
-        List<AssignmentStatsDTO.PlayerAssignmentDTO> assignments =
-                computeInitialAssignments(configuredBosses, enabledPlayers);
+        List<AssignmentStatsDTO.PlayerAssignmentDTO> assignments = tierMode
+                ? computeTierAssignments(configuredBosses, enabledPlayers, topPlayerIds, tierLevelIds)
+                : computeInitialAssignments(configuredBosses, enabledPlayers);
 
         AssignmentStatsDTO result = AssignmentStatsDTO.builder()
                 .currentSeason(currentSeason)
+                .mode(mode)
+                .rankingReference(tierMode ? rankingReference : null)
+                .rankingSeason(tierMode ? rankingSeason : null)
                 .bosses(configuredBosses)
                 .playerAssignments(assignments)
                 .build();
@@ -534,6 +583,65 @@ public class AssignmentService {
                         .playerName(p.getUserGameName())
                         .assignments(assignments.getOrDefault(p.getUserId(), Collections.emptyMap()))
                         .build())
+                .sorted(Comparator.comparing(AssignmentStatsDTO.PlayerAssignmentDTO::getPlayerName))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Modalità TIER: primi TOP_PLAYERS_COUNT della classifica con almeno un attacco valido.
+     * Chi non ne ha è escluso esplicitamente, perché il suo PCI 0% lo colloca sopra chi è sotto la media.
+     */
+    private Set<String> selectTopPlayers(List<PlayerRankDTO> ranking) {
+        return ranking.stream()
+                .filter(r -> r.getValidAttackCount() > 0)
+                .limit(TOP_PLAYERS_COUNT)
+                .map(PlayerRankDTO::getUserId)
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * Modalità TIER: id degli ultimi TIER_LEVELS_COUNT livelli configurati. Va calcolato sulla richiesta
+     * e non sui boss risolti: un boss scartato farebbe rientrare un livello precedente.
+     */
+    private Set<Integer> lastTierLevelIds(List<AssignmentConfigInputDTO.LevelBossEntry> entries) {
+        List<Integer> ids = entries.stream()
+                .map(AssignmentConfigInputDTO.LevelBossEntry::getLevelId)
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList());
+        return new HashSet<>(ids.subList(Math.max(0, ids.size() - TIER_LEVELS_COUNT), ids.size()));
+    }
+
+    /**
+     * Modalità TIER: boss top consigliati ai top player, boss low ai mid player. Tutto il resto
+     * (side, livelli prima degli ultimi 5, tier dell'altro gruppo) è sconsigliato. Vale anche per i
+     * boss senza storico; nessun affrontabile e nessun bilanciamento.
+     */
+    private List<AssignmentStatsDTO.PlayerAssignmentDTO> computeTierAssignments(
+            List<AssignmentStatsDTO.ConfiguredBossDTO> bosses,
+            Map<String, PlayerDocument> enabledPlayers,
+            Set<String> topPlayerIds,
+            Set<Integer> tierLevelIds) {
+
+        return enabledPlayers.values().stream()
+                .map(p -> {
+                    boolean topPlayer = topPlayerIds.contains(p.getUserId());
+                    Map<String, String> pa = new HashMap<>();
+                    for (AssignmentStatsDTO.ConfiguredBossDTO b : bosses) {
+                        String bossKey = b.getLevelId() + "_" + b.getApiType();
+                        boolean recommended = tierLevelIds.contains(b.getLevelId()) && b.isTopTier() == topPlayer;
+                        pa.put(bossKey, recommended ? "consigliato" : "sconsigliato");
+                        for (AssignmentStatsDTO.MiniDTO m : b.getMinis()) {
+                            pa.put(bossKey + "__" + m.getUnitId(), "sconsigliato");
+                        }
+                    }
+                    return AssignmentStatsDTO.PlayerAssignmentDTO.builder()
+                            .userId(p.getUserId())
+                            .playerName(p.getUserGameName())
+                            .tier(topPlayer ? TIER_TOP : TIER_MID)
+                            .assignments(pa)
+                            .build();
+                })
                 .sorted(Comparator.comparing(AssignmentStatsDTO.PlayerAssignmentDTO::getPlayerName))
                 .collect(Collectors.toList());
     }

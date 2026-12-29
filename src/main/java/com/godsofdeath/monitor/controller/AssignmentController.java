@@ -25,7 +25,12 @@ public class AssignmentController {
     private final AssignmentService assignmentService;
 
     @PostMapping("/stats")
-    @Operation(summary = "Calcola stats delle ultime 5 season per i boss configurati")
+    @Operation(summary = "Calcola stats e assegnazioni iniziali per i boss configurati",
+            description = "Usa la season corrente e le 10 precedenti. mode STANDARD (default): assegnazioni per delta "
+                    + "dalla media gilda, con bilanciamento. mode TIER: negli ultimi 5 livelli i boss topTier sono "
+                    + "consigliati ai primi 15 della classifica (rankingReference PREVIOUS, default, o CURRENT) e gli "
+                    + "altri boss ai restanti giocatori; tutto il resto è sconsigliato. KO se la classifica non è "
+                    + "disponibile o è vuota.")
     public ResponseEntity<GenericResponseDTO<AssignmentStatsDTO>> computeStats(
             @RequestBody AssignmentConfigInputDTO input) {
         return ResponseEntity.ok(assignmentService.computeStats(input));
